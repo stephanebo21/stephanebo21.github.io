@@ -154,7 +154,7 @@ function loadEtage() {
 function setEtage(e) {
   etage = e ? { id: e.id, name: e.name } : null;
   // les noms donnes dans la session valent pour l'etage en cours
-  Object.assign(xr, { roomNames: new Map(), asked: new Set(), namesMatched: false });
+  Object.assign(xr, { roomNames: new Map(), asked: new Set(), namesMatched: false, currentRoom: null });
   try {
     localStorage.setItem(ETAGE_KEY, JSON.stringify(etage && { ...etage, project_id: project && project.id }));
   } catch {
