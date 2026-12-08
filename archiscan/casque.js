@@ -85,6 +85,55 @@ const dbDelete = (id) => dbRun("readwrite", (s) => s.delete(id));
 
 let records = [];
 
+// ------------------------------------------------------------------ projets (un par client)
+// Le casque ne permet pas de taper un nom : les projets s'appellent "Client 1", "Client 2"...
+// et se renomment ensuite sur le PC (ArchiScan Bureau), qui garde le lien par project_id.
+
+const PROJECT_KEY = "archiscan-projet";
+let project = null; // { id, name } : projet en cours
+
+function loadProject() {
+  try {
+    project = JSON.parse(localStorage.getItem(PROJECT_KEY)) || null;
+  } catch {
+    project = null;
+  }
+}
+
+function setProject(p) {
+  project = p;
+  try {
+    localStorage.setItem(PROJECT_KEY, JSON.stringify(p));
+  } catch {
+    // stockage indisponible : le projet vaut pour cette session seulement
+  }
+}
+
+function projects() {
+  const map = new Map();
+  for (const r of records) {
+    const id = r.scan.project_id || "";
+    const p = map.get(id) || { id, name: r.scan.project || "Sans projet", count: 0, last: "" };
+    p.count++;
+    if (r.scan.captured_at > p.last) p.last = r.scan.captured_at;
+    map.set(id, p);
+  }
+  if (project && !map.has(project.id)) map.set(project.id, { ...project, count: 0, last: "~" });
+  return [...map.values()].sort((a, b) => b.last.localeCompare(a.last));
+}
+
+function nextProjectName() {
+  const nums = projects().map((p) => Number((/^Client (\d+)$/.exec(p.name) || [])[1] || 0));
+  return `Client ${Math.max(0, ...nums) + 1}`;
+}
+
+function newProject() {
+  const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  setProject({ id, name: nextProjectName() });
+}
+
+const inProject = (r) => (r.scan.project_id || "") === (project ? project.id : "");
+
 async function loadScans() {
   records = (await dbAll()).sort((a, b) => b.scan.captured_at.localeCompare(a.scan.captured_at));
   renderScans();
@@ -112,7 +161,7 @@ function renderScans() {
       r.pc_id ? '<span class="tag ok">sur le PC</span>' : "",
       r.file_saved ? '<span class="tag">fichier</span>' : "",
     ].join(" ");
-    return `<tr><td><b>${esc(r.scan.name)}</b><br><span class="muted small">${when}</span></td>
+    return `<tr><td><b>${esc(r.scan.name)}</b><br><span class="muted small">${esc(r.scan.project || "Sans projet")} · ${when}</span></td>
       <td>${countsText(r.counts)}<br>${tags}</td>
       <td class="actions">
         <button class="small secondary" data-act="save" data-id="${r.client_id}">Fichier</button>
@@ -475,7 +524,7 @@ function go(screen) {
 }
 
 function uniqueName(base) {
-  const taken = new Set(records.map((r) => r.scan.name));
+  const taken = new Set(records.filter(inProject).map((r) => r.scan.name));
   if (!taken.has(base)) return base;
   for (let i = 2; ; i++) if (!taken.has(`${base} (${i})`)) return `${base} (${i})`;
 }
@@ -531,22 +580,61 @@ function uiButton(label, x, y, w, h, action, opts = {}) {
 
 const SCREENS = {
   home() {
+    uiText(`Projet : ${project ? project.name : "aucun"}`, 40, 130, 36, INK, "bold");
+    uiButton("Changer de projet", 664, 95, 320, 70, () => { ui.page = 0; go("projects"); }, { size: 28 });
     const cur = xr.record && xr.record.scan.captured_at ? xr.record : null;
-    uiText(cur ? `Pièce en cours : ${cur.scan.name}` : "Aucune pièce en cours", 40, 135, 36, INK, "600");
-    uiText(cur ? countsText(cur.counts) + (cur.pc_id ? " · envoyée au PC" : "")
-      : "Commencez par « Nouvelle pièce ».", 40, 182, 28, MUTED);
+    const mine = records.filter(inProject);
+    uiText(cur ? `Pièce en cours : ${cur.scan.name} (${countsText(cur.counts)})`
+      : `${mine.length} pièce(s) dans ce projet. Commencez par « Nouvelle pièce ».`, 40, 200, 28, MUTED);
     const pending = records.filter((r) => !r.pc_id).length;
-    uiButton("Nouvelle pièce", 40, 225, 460, 100, () => go("name"), { primary: true, size: 36 });
-    uiButton(cur ? `Relire « ${cur.scan.name} »` : "Relire la pièce", 524, 225, 460, 100,
+    uiButton("Nouvelle pièce", 40, 240, 460, 95, () => go("name"), { primary: true, size: 36, enabled: !!project });
+    uiButton(cur ? `Relire « ${cur.scan.name} »` : "Relire la pièce", 524, 240, 460, 95,
       () => go("check"), { enabled: !!cur });
-    uiButton(`Mes relevés (${records.length})`, 40, 345, 460, 100, () => { ui.page = 0; go("list"); });
-    uiButton(pending ? `Envoyer au PC (${pending})` : "Envoyer au PC", 524, 345, 460, 100,
+    uiButton(`Pièces du projet (${mine.length})`, 40, 350, 460, 95, () => { ui.page = 0; go("list"); });
+    uiButton(pending ? `Envoyer au PC (${pending})` : "Envoyer au PC", 524, 350, 460, 95,
       () => sendAll(), { enabled: pc.online && pending > 0 });
-    uiButton("Enregistrer les fichiers", 40, 465, 460, 100, () => saveAll(), { enabled: records.length > 0 });
-    uiButton("Quitter", 524, 465, 460, 100, () => xr.session.end(), { danger: true });
-    uiText("Viser + gâchette : choisir   ·   Grip : afficher / cacher ce menu", 40, 615, 26, MUTED);
+    uiButton("Enregistrer les fichiers", 40, 460, 460, 95, () => saveAll(), { enabled: records.length > 0 });
+    if (APP_MODE) {
+      // fermer la page laisse l'app vide a la relance : on quitte par le menu du casque
+      uiText("Pour quitter : bouton Meta,", 524, 490, 26, MUTED);
+      uiText("puis « Quitter ».", 524, 525, 26, MUTED);
+    } else {
+      uiButton("Quitter", 524, 460, 460, 95, () => xr.session.end(), { danger: true });
+    }
+    uiText("Viser + gâchette : choisir   ·   Grip : afficher / cacher ce menu", 40, 610, 26, MUTED);
     uiText(pc.online ? "Câble branché et ArchiScan lancé sur le PC : l'envoi est possible."
-      : "Sans PC, les relevés restent dans le casque. Envoyez-les plus tard.", 40, 660, 26, MUTED);
+      : "Sans PC, les relevés restent dans le casque. Envoyez-les plus tard.", 40, 650, 26, MUTED);
+  },
+
+  projects() {
+    uiText("Projets", 40, 130, 38, INK, "bold");
+    const all = projects();
+    uiButton(`Nouveau projet : ${nextProjectName()}`, 524, 95, 460, 70, () => {
+      newProject();
+      xr.record = null;
+      go("home");
+      setStatus($("status"), `Projet « ${project.name} » créé.`, "ok");
+    }, { primary: true, size: 28 });
+    const per = 4;
+    const pages = Math.max(1, Math.ceil(all.length / per));
+    ui.page = Math.min(ui.page, pages - 1);
+    const items = all.slice(ui.page * per, ui.page * per + per);
+    if (!items.length) uiText("Aucun projet : créez-en un.", 40, 220, 30, MUTED);
+    items.forEach((p, i) => {
+      const y = 185 + i * 100;
+      const current = project && p.id === project.id;
+      uiButton("", 40, y, 944, 90, () => {
+        setProject({ id: p.id, name: p.name });
+        xr.record = null;
+        go("home");
+      });
+      uiText((current ? "● " : "") + p.name, 70, y + 30, 32, INK, "600");
+      uiText(`${p.count} pièce(s)` + (p.last && p.last !== "~" ? ` · dernier relevé ${whenOf({ scan: { captured_at: p.last } })}` : ""),
+        70, y + 66, 24, MUTED);
+    });
+    uiButton("◀", 40, 600, 200, 90, () => { ui.page--; ui.dirty = true; }, { enabled: ui.page > 0 });
+    uiButton("Retour", 260, 600, 504, 90, () => go("home"));
+    uiButton("▶", 784, 600, 200, 90, () => { ui.page++; ui.dirty = true; }, { enabled: ui.page < pages - 1 });
   },
 
   name() {
@@ -582,12 +670,13 @@ const SCREENS = {
   },
 
   list() {
-    uiText("Mes relevés", 40, 130, 38, INK, "bold");
+    const mine = records.filter(inProject);
+    uiText(`Pièces : ${project ? project.name : "sans projet"}`, 40, 130, 38, INK, "bold");
     const per = 4;
-    const pages = Math.max(1, Math.ceil(records.length / per));
+    const pages = Math.max(1, Math.ceil(mine.length / per));
     ui.page = Math.min(ui.page, pages - 1);
     if (pages > 1) uiText(`page ${ui.page + 1} / ${pages}`, 800, 130, 26, MUTED);
-    const items = records.slice(ui.page * per, ui.page * per + per);
+    const items = mine.slice(ui.page * per, ui.page * per + per);
     if (!items.length) uiText("Aucun relevé pour l'instant.", 40, 220, 30, MUTED);
     items.forEach((r, i) => {
       const y = 170 + i * 105;
@@ -713,7 +802,7 @@ function roomCapture() {
   xr.session.initiateRoomCapture()
     .then(() => setStatus($("status"), "Espace configuré : vérifiez les contours.", "ok"))
     // le Quest ne l'autorise qu'une fois par session
-    .catch((err) => setStatus($("status"), "Configuration impossible (" + err.message + ") : quittez et relancez l'app.", "err"));
+    .catch((err) => setStatus($("status"), "Déjà faite pour ce lancement : quittez (bouton Meta) et relancez l'app.", "err"));
 }
 
 function insidePolygon(x, z, pts) {
@@ -792,7 +881,10 @@ function onFrame(t, frame) {
 function newRecord(name) {
   return {
     client_id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    scan: { version: 1, name, source: "webxr", user_agent: navigator.userAgent, planes: [], meshes: [] },
+    scan: {
+      version: 1, name, project_id: project ? project.id : null, project: project ? project.name : null,
+      source: "webxr", user_agent: navigator.userAgent, planes: [], meshes: [],
+    },
     counts: { wall: 0, door: 0, window: 0 },
     pc_id: null,
     file_saved: false,
@@ -835,7 +927,7 @@ async function startXR() {
       xr.session = null;
       btn.disabled = false;
       await loadScans();
-      if (APP_MODE) window.close(); // l'app installee n'a pas de page a montrer
+      // (pas de window.close() : l'app installee resterait vide a la relance)
     });
     remoteLog(`Session immersive-ar demarree (repere ${xr.refName}).`);
     session.requestAnimationFrame(onFrame);
@@ -897,6 +989,15 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch((err) => setStatus($("status"), "Mode hors ligne indisponible : " + err, "err"));
 }
 initStorage();
-loadScans().then(initXR); // apres le chargement : le menu connait les releves deja faits
+loadProject();
+loadScans().then(() => {
+  if (!project) {
+    // premier lancement (ou relevés d'avant les projets) : on reprend le plus recent, sinon Client 1
+    const last = projects()[0];
+    if (last && last.id) setProject({ id: last.id, name: last.name });
+    else newProject();
+  }
+  initXR(); // apres le chargement : le menu connait les releves deja faits
+});
 checkPC();
 setInterval(checkPC, 5000);
