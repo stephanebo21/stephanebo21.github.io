@@ -820,12 +820,14 @@ const SCREENS = {
   projects() {
     uiText("Projets", 40, 130, 38, INK, "bold");
     const all = projects();
-    uiButton(`Nouveau projet : ${nextProjectName()}`, 524, 95, 460, 70, () => {
+    uiButton(`Nouveau : ${nextProjectName()}`, 284, 95, 340, 70, () => {
       newProject();
       setEtage(null);
       go("etages");
       setStatus($("status"), `Projet « ${project.name} » créé : choisissez l'étage.`, "ok");
     }, { primary: true, size: 28 });
+    confirmButton(`Supprimer « ${project ? project.name : ""} »`, 644, 95, 340, 70, deleteProject,
+      { enabled: !!project, size: 26 });
     pagedRows(all, (p, y) => {
       const current = project && p.id === project.id;
       uiButton("", 40, y, 944, 90, () => {
@@ -882,6 +884,8 @@ const SCREENS = {
 
   list() {
     uiText(`Pièces : ${etage ? etage.name : ""}`, 40, 130, 38, INK, "bold");
+    confirmButton("Supprimer l'étage", 664, 95, 320, 70, deleteEtage,
+      { enabled: records.some(inEtage), size: 28 });
     pagedRows(records.filter(inEtage), (r, y) => {
       uiButton("", 40, y, 944, 90, () => { ui.detail = r.client_id; go("detail"); });
       uiText(r.scan.name, 70, y + 30, 32, INK, "600");
@@ -900,17 +904,12 @@ const SCREENS = {
     uiText(countsText(r.counts) + (r.floor_area ? `, ${r.floor_area.toFixed(1)} m²` : ""), 40, 240, 30, INK);
     uiText(r.pc_id ? "Envoyé au PC." : "Pas encore envoyé au PC.", 40, 285, 30, r.pc_id ? GREEN : MUTED);
     uiText("Pour la relever à nouveau : « Enregistrer l'étage » refait toutes les pièces.", 40, 340, 26, MUTED);
-    uiButton(ui.confirm ? "Confirmer la suppression" : "Supprimer", 40, 460, 460, 100, async () => {
-      if (!ui.confirm) {
-        ui.confirm = true;
-        ui.dirty = true;
-        return;
-      }
+    confirmButton("Supprimer cette pièce", 40, 460, 460, 100, async () => {
       await dbDelete(r.client_id);
       await loadScans();
       go("list");
-      setStatus($("status"), `« ${r.scan.name} » supprimé.`, "ok");
-    }, { danger: true });
+      setStatus($("status"), `« ${r.scan.name} » supprimé du casque.`, "ok");
+    });
     uiButton("Retour", 524, 460, 460, 100, () => go("list"));
   },
 };
@@ -926,6 +925,43 @@ function pagedRows(items, drawRow, empty, back) {
   uiButton("◀", 40, 600, 200, 90, () => { ui.page--; ui.dirty = true; }, { enabled: ui.page > 0 });
   uiButton("Retour", 260, 600, 504, 90, back);
   uiButton("▶", 784, 600, 200, 90, () => { ui.page++; ui.dirty = true; }, { enabled: ui.page < pages - 1 });
+}
+
+// bouton rouge en deux temps : "Supprimer", puis "Confirmer ?"
+function confirmButton(label, x, y, w, h, action, opts = {}) {
+  uiButton(ui.confirm ? "Confirmer ?" : label, x, y, w, h, () => {
+    if (!ui.confirm) {
+      ui.confirm = true;
+      ui.dirty = true;
+      return;
+    }
+    return action();
+  }, { ...opts, danger: true });
+}
+
+async function deleteRecords(keep) {
+  const gone = records.filter((r) => !keep(r));
+  for (const r of gone) await dbDelete(r.client_id);
+  await loadScans();
+  return gone.length;
+}
+
+async function deleteEtage() {
+  const name = etage.name;
+  const n = await deleteRecords((r) => !inEtage(r));
+  go("home");
+  setStatus($("status"), `${name} supprimé du casque (${n} pièce(s)).`, "ok");
+}
+
+async function deleteProject() {
+  const name = project.name;
+  const n = await deleteRecords((r) => !inProject(r));
+  const next = projects()[0];
+  if (next && next.id) setProject({ id: next.id, name: next.name });
+  else newProject();
+  setEtage(etages()[0] || null);
+  go("projects");
+  setStatus($("status"), `Projet « ${name} » supprimé du casque (${n} pièce(s)).`, "ok");
 }
 
 function askName(roomId, isNew) {
