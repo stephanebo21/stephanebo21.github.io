@@ -154,7 +154,7 @@ function loadEtage() {
 function setEtage(e) {
   etage = e ? { id: e.id, name: e.name } : null;
   // les noms donnes dans la session valent pour l'etage en cours
-  Object.assign(xr, { roomNames: new Map(), asked: new Set(), namesMatched: false, currentRoom: null });
+  Object.assign(xr, { roomNames: new Map(), namesMatched: false, currentRoom: null });
   try {
     localStorage.setItem(ETAGE_KEY, JSON.stringify(etage && { ...etage, project_id: project && project.id }));
   } catch {
@@ -173,6 +173,11 @@ function etages() {
   }
   if (etage && !map.has(etage.id)) map.set(etage.id, { ...etage, count: 0, last: "" });
   return [...map.values()].sort((a, b) => b.last.localeCompare(a.last));
+}
+
+// etage le plus recent du projet, sinon un rez-de-chaussee : pas d'etape avant le releve
+function defaultEtage() {
+  return etages()[0] || { id: uuid(), name: "Rez-de-chaussée" };
 }
 
 function chooseEtage(name) {
@@ -311,7 +316,7 @@ const xr = {
   session: null, gl: null, refSpace: null, refName: "", prog: null, buf: null,
   ids: new Map(), nextId: 0, t0: 0, firstPlanesAt: 0,
   pendingCapture: null, saving: false, flashColor: null, flashUntil: 0, rays: [], texProg: null,
-  rooms: [], roomNames: new Map(), asked: new Set(), currentRoom: null, namesMatched: false, frame: 0,
+  rooms: [], roomNames: new Map(), currentRoom: null, namesMatched: false, frame: 0,
 };
 
 function idFor(obj, prefix) {
@@ -723,7 +728,7 @@ const INK = "#1b1f24", MUTED = "#5b6470", RED = "#b42318", GREEN = "#1a7f37";
 
 const ui = {
   visible: true, needPlace: true, screen: "home", msg: "", kind: "", page: 0, detail: null, confirm: false,
-  buttons: [], hover: -1, dirty: true, liveKey: "", naming: null, namingNew: false,
+  buttons: [], hover: -1, dirty: true, liveKey: "", naming: null,
   canvas: null, ctx: null, tex: null, quadBuf: null, pos: null, right: null, normal: null,
 };
 
@@ -804,7 +809,7 @@ const SCREENS = {
     40, 255, 28, cur && !roomName(cur) ? RED : INK, "600");
     uiText(`${xr.rooms.length} pièce(s) détectée(s), ${named} nommée(s)`, 40, 292, 26, MUTED);
     const pending = records.filter((r) => !r.pc_id).length;
-    uiButton("Nommer cette pièce", 40, 325, 460, 90, () => askName(cur.id, false), { enabled: !!cur });
+    uiButton("Nommer cette pièce", 40, 325, 460, 90, () => askName(cur.id), { enabled: !!cur });
     uiButton(`Enregistrer l'étage (${xr.rooms.length})`, 524, 325, 460, 90, () => { xr.pendingCapture = "menu"; },
       { primary: true, enabled: !!etage && xr.rooms.length > 0 });
     uiButton(`Pièces de l'étage (${records.filter(inEtage).length})`, 40, 430, 460, 90,
@@ -822,9 +827,9 @@ const SCREENS = {
     const all = projects();
     uiButton(`Nouveau : ${nextProjectName()}`, 284, 95, 340, 70, () => {
       newProject();
-      setEtage(null);
-      go("etages");
-      setStatus($("status"), `Projet « ${project.name} » créé : choisissez l'étage.`, "ok");
+      setEtage(defaultEtage());
+      go("home");
+      setStatus($("status"), `Projet « ${project.name} » créé.`, "ok");
     }, { primary: true, size: 28 });
     confirmButton(`Supprimer « ${project ? project.name : ""} »`, 644, 95, 340, 70, deleteProject,
       { enabled: !!project, size: 26 });
@@ -832,7 +837,7 @@ const SCREENS = {
       const current = project && p.id === project.id;
       uiButton("", 40, y, 944, 90, () => {
         setProject({ id: p.id, name: p.name });
-        setEtage(etages()[0] || null);
+        setEtage(defaultEtage());
         go("home");
       });
       uiText((current ? "● " : "") + p.name, 70, y + 30, 32, INK, "600");
@@ -867,7 +872,7 @@ const SCREENS = {
 
   name() {
     const room = xr.rooms.find((r) => r.id === ui.naming);
-    uiText(ui.namingNew ? "Nouvelle pièce : quel est son nom ?" : "Nom de la pièce où vous êtes", 40, 125, 36, INK, "600");
+    uiText("Nom de la pièce où vous êtes", 40, 125, 36, INK, "600");
     if (room) uiText(`${countsText(room.counts)}, ${room.area.toFixed(1)} m²`, 40, 160, 26, MUTED);
     const names = [...ROOM_NAMES, uniqueRoomName("Pièce")];
     names.forEach((n, i) => {
@@ -879,7 +884,7 @@ const SCREENS = {
         setStatus($("status"), `Pièce nommée : ${name}`, "ok");
       }, { size: 30 });
     });
-    uiButton(ui.namingNew ? "Plus tard" : "Retour", 40, 630, 944, 76, () => go("home"));
+    uiButton("Retour", 40, 630, 944, 76, () => go("home"));
   },
 
   list() {
@@ -959,13 +964,13 @@ async function deleteProject() {
   const next = projects()[0];
   if (next && next.id) setProject({ id: next.id, name: next.name });
   else newProject();
-  setEtage(etages()[0] || null);
+  setEtage(defaultEtage());
   go("projects");
   setStatus($("status"), `Projet « ${name} » supprimé du casque (${n} pièce(s)).`, "ok");
 }
 
-function askName(roomId, isNew) {
-  Object.assign(ui, { naming: roomId, namingNew: isNew });
+function askName(roomId) {
+  ui.naming = roomId;
   go("name");
 }
 
@@ -1058,8 +1063,8 @@ function roomCapture() {
     .catch((err) => setStatus($("status"), "Déjà faite pour ce lancement : quittez (bouton Meta) et relancez l'app.", "err"));
 }
 
-// pieces vues par le casque et piece ou se tient l'utilisateur ; en entrant dans une piece
-// sans nom, le menu revient devant lui pour la nommer
+// pieces vues par le casque et piece ou se tient l'utilisateur (affichee dans le menu ;
+// rien n'est demande en passant d'une piece a l'autre)
 function updateRooms(frame, planes) {
   xr.rooms = segmentRooms(planes);
   if (xr.rooms.length && !xr.namesMatched) {
@@ -1074,14 +1079,7 @@ function updateRooms(frame, planes) {
     ui.liveKey = key;
     if (ui.screen === "home") ui.dirty = true;
   }
-  if (id === xr.currentRoom) return;
   xr.currentRoom = id;
-  if (here && !roomName(here) && !xr.asked.has(id) && etage && ["home", "name"].includes(ui.screen)) {
-    xr.asked.add(id);
-    askName(id, true);
-    Object.assign(ui, { visible: true, needPlace: true });
-    flash(FLASH_OK);
-  }
 }
 
 function onFrame(t, frame) {
@@ -1160,7 +1158,7 @@ async function startXR() {
     }
     Object.assign(xr, {
       t0: performance.now(), firstPlanesAt: 0, pendingCapture: null, rays: [], frame: 0,
-      rooms: [], roomNames: new Map(), asked: new Set(), currentRoom: null, namesMatched: false,
+      rooms: [], roomNames: new Map(), currentRoom: null, namesMatched: false,
     });
     go("home");
     Object.assign(ui, { visible: true, needPlace: true, hover: -1 });
@@ -1245,7 +1243,7 @@ loadScans().then(() => {
     else newProject();
   }
   loadEtage();
-  if (!etage) setEtage(etages()[0] || null);
+  if (!etage) setEtage(defaultEtage());
   initXR(); // apres le chargement : le menu connait les releves deja faits
 });
 checkPC();
