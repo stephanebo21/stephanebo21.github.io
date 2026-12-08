@@ -9,6 +9,7 @@ const $ = (id) => document.getElementById(id);
 function setStatus(el, msg, kind = "") {
   el.textContent = msg;
   el.className = "status " + kind;
+  if (xr.session) Object.assign(ui, { msg, kind, dirty: true }); // en realite mixte : sur le menu
 }
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -24,6 +25,7 @@ const APP_MODE = new URLSearchParams(location.search).get("app") === "immersive"
 const pc = { online: false };
 
 async function checkPC() {
+  const was = pc.online;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 1500);
   try {
@@ -34,6 +36,7 @@ async function checkPC() {
   } finally {
     clearTimeout(timer);
   }
+  if (was !== pc.online) ui.dirty = true;
   const el = $("pc");
   el.textContent = pc.online ? "PC connecté" : "PC non connecté : les relevés restent dans le casque";
   el.className = "pill " + (pc.online ? "on" : "off");
@@ -117,10 +120,6 @@ function renderScans() {
       </td></tr>`;
   });
   box.innerHTML = `<table>${rows.join("")}</table>`;
-}
-
-function defaultName() {
-  return `Pièce ${records.length + 1}`;
 }
 
 // ------------------------------------------------------------------ export
@@ -215,8 +214,8 @@ function kindOf(label) {
 const xr = {
   session: null, gl: null, refSpace: null, refName: "", prog: null, buf: null,
   ids: new Map(), nextId: 0, t0: 0, firstPlanesAt: 0,
-  roomCaptureAsked: false, autoSaved: false, pendingCapture: null, saving: false,
-  flashColor: null, flashUntil: 0, record: null,
+  pendingCapture: null, saving: false, flashColor: null, flashUntil: 0, record: null, rays: [],
+  texProg: null,
 };
 
 function idFor(obj, prefix) {
@@ -277,6 +276,7 @@ function collectMeshes(frame) {
 }
 
 async function saveScan(frame, reason) {
+  if (!xr.record) return;
   const planes = collectPlanes(frame);
   if (!planes.length) {
     remoteLog("Capture demandee mais aucun plan detecte.", "warn");
@@ -302,8 +302,10 @@ async function saveScan(frame, reason) {
   xr.saving = true;
   try {
     await dbPut(rec);
-    const msg = `« ${rec.scan.name} » enregistré (${reason}) : ${countsText(rec.counts)}`;
-    remoteLog(msg);
+    await loadScans();
+    const msg = `« ${rec.scan.name} » enregistré : ${countsText(rec.counts)}`;
+    remoteLog(`${msg} (${reason})`);
+    go("home");
     setStatus($("status"), msg, "ok");
     flash(FLASH_OK);
   } catch (err) {
@@ -324,13 +326,17 @@ function flash(color) {
   }
 }
 
-// --- rendu minimal : contours des plans en lignes -----------------------------
+// --- rendu : contours des plans en lignes, menu flottant en texture --------------
 
 const VS = `attribute vec3 aPos; attribute vec3 aCol; uniform mat4 uProj; uniform mat4 uView;
 varying vec3 vCol; void main() { vCol = aCol; gl_Position = uProj * uView * vec4(aPos, 1.0); }`;
 const FS = `precision mediump float; varying vec3 vCol; void main() { gl_FragColor = vec4(vCol, 1.0); }`;
+const VS_TEX = `attribute vec3 aPos; attribute vec2 aUV; uniform mat4 uProj; uniform mat4 uView;
+varying vec2 vUV; void main() { vUV = aUV; gl_Position = uProj * uView * vec4(aPos, 1.0); }`;
+const FS_TEX = `precision mediump float; varying vec2 vUV; uniform sampler2D uTex;
+void main() { gl_FragColor = texture2D(uTex, vUV); }`;
 
-function setupGL(gl) {
+function program(gl, vs, fs, attribs) {
   const sh = (type, src) => {
     const s = gl.createShader(type);
     gl.shaderSource(s, src);
@@ -339,15 +345,30 @@ function setupGL(gl) {
     return s;
   };
   const prog = gl.createProgram();
-  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
-  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
-  xr.prog = {
-    p: prog, aPos: gl.getAttribLocation(prog, "aPos"), aCol: gl.getAttribLocation(prog, "aCol"),
-    uProj: gl.getUniformLocation(prog, "uProj"), uView: gl.getUniformLocation(prog, "uView"),
-  };
+  const out = { p: prog, uProj: gl.getUniformLocation(prog, "uProj"), uView: gl.getUniformLocation(prog, "uView") };
+  for (const a of attribs) out[a] = gl.getAttribLocation(prog, a);
+  return out;
+}
+
+function setupGL(gl) {
+  xr.prog = program(gl, VS, FS, ["aPos", "aCol"]);
+  xr.texProg = program(gl, VS_TEX, FS_TEX, ["aPos", "aUV"]);
   xr.buf = gl.createBuffer();
+  ui.quadBuf = gl.createBuffer();
+  ui.tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, ui.tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  ui.canvas = document.createElement("canvas");
+  ui.canvas.width = PANEL.CW;
+  ui.canvas.height = PANEL.CH;
+  ui.ctx = ui.canvas.getContext("2d");
 }
 
 function buildLines(planes, now) {
@@ -361,7 +382,62 @@ function buildLines(planes, now) {
       data.push(a[0], a[1], a[2], col[0], col[1], col[2], b[0], b[1], b[2], col[0], col[1], col[2]);
     }
   }
-  return new Float32Array(data);
+  return data;
+}
+
+function buildRays() {
+  const data = [];
+  const seg = (a, b, c) => data.push(a[0], a[1], a[2], c[0], c[1], c[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  for (const [o, end, onPanel] of xr.rays) {
+    const c = onPanel ? [0.3, 0.6, 1.0] : [0.85, 0.85, 0.85];
+    seg(o, end, c);
+    if (onPanel) { // curseur
+      const s = 0.012;
+      seg([end[0] - s, end[1], end[2]], [end[0] + s, end[1], end[2]], c);
+      seg([end[0], end[1] - s, end[2]], [end[0], end[1] + s, end[2]], c);
+    }
+  }
+  return data;
+}
+
+function drawLines(gl, pose, layer, data) {
+  if (!data.length) return;
+  const P = xr.prog;
+  gl.useProgram(P.p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, xr.buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(P.aPos);
+  gl.vertexAttribPointer(P.aPos, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(P.aCol);
+  gl.vertexAttribPointer(P.aCol, 3, gl.FLOAT, false, 24, 12);
+  for (const view of pose.views) {
+    const vp = layer.getViewport(view);
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    gl.uniformMatrix4fv(P.uProj, false, view.projectionMatrix);
+    gl.uniformMatrix4fv(P.uView, false, view.transform.inverse.matrix);
+    gl.drawArrays(gl.LINES, 0, data.length / 6);
+  }
+  gl.disableVertexAttribArray(P.aCol);
+}
+
+function drawPanel(gl, pose, layer) {
+  const P = xr.texProg;
+  gl.useProgram(P.p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, ui.quadBuf);
+  gl.enableVertexAttribArray(P.aPos);
+  gl.vertexAttribPointer(P.aPos, 3, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(P.aUV);
+  gl.vertexAttribPointer(P.aUV, 2, gl.FLOAT, false, 20, 12);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, ui.tex);
+  for (const view of pose.views) {
+    const vp = layer.getViewport(view);
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    gl.uniformMatrix4fv(P.uProj, false, view.projectionMatrix);
+    gl.uniformMatrix4fv(P.uView, false, view.transform.inverse.matrix);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+  gl.disableVertexAttribArray(P.aUV);
 }
 
 function draw(frame, planes, now) {
@@ -372,22 +448,298 @@ function draw(frame, planes, now) {
   gl.clearColor(0, 0, 0, 0); // transparent : on voit le passthrough
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   if (!pose) return;
-  const lines = buildLines(planes, now);
-  if (!lines.length) return;
-  const P = xr.prog;
-  gl.useProgram(P.p);
-  gl.bindBuffer(gl.ARRAY_BUFFER, xr.buf);
-  gl.bufferData(gl.ARRAY_BUFFER, lines, gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(P.aPos);
-  gl.vertexAttribPointer(P.aPos, 3, gl.FLOAT, false, 24, 0);
-  gl.enableVertexAttribArray(P.aCol);
-  gl.vertexAttribPointer(P.aCol, 3, gl.FLOAT, false, 24, 12);
-  for (const view of pose.views) {
-    const vp = layer.getViewport(view);
-    gl.viewport(vp.x, vp.y, vp.width, vp.height);
-    gl.uniformMatrix4fv(P.uProj, false, view.projectionMatrix);
-    gl.uniformMatrix4fv(P.uView, false, view.transform.inverse.matrix);
-    gl.drawArrays(gl.LINES, 0, lines.length / 6);
+  drawLines(gl, pose, layer, buildLines(planes, now));
+  if (ui.visible && ui.pos) drawPanel(gl, pose, layer);
+  drawLines(gl, pose, layer, buildRays());
+}
+
+// ------------------------------------------------------------------ menu dans le casque
+// En realite mixte la page n'est pas visible : un panneau flottant la remplace. On le vise
+// avec la manette (ou la main), gachette (ou pincement) = cliquer, grip = afficher / cacher.
+
+const PANEL = { W: 0.8, H: 0.625, CW: 1024, CH: 800 };
+const ROOM_NAMES = [
+  "Salon", "Séjour", "Cuisine", "Chambre", "Chambre 2", "Chambre 3", "Salle de bain",
+  "WC", "Bureau", "Entrée", "Couloir", "Buanderie", "Cellier", "Garage",
+];
+const INK = "#1b1f24", MUTED = "#5b6470", RED = "#b42318", GREEN = "#1a7f37";
+
+const ui = {
+  visible: true, needPlace: true, screen: "home", msg: "", kind: "", page: 0, detail: null, confirm: false,
+  buttons: [], hover: -1, dirty: true, live: null, liveKey: "",
+  canvas: null, ctx: null, tex: null, quadBuf: null, pos: null, right: null, normal: null,
+};
+
+function go(screen) {
+  Object.assign(ui, { screen, confirm: false, msg: "", dirty: true });
+}
+
+function uniqueName(base) {
+  const taken = new Set(records.map((r) => r.scan.name));
+  if (!taken.has(base)) return base;
+  for (let i = 2; ; i++) if (!taken.has(`${base} (${i})`)) return `${base} (${i})`;
+}
+
+function whenOf(rec) {
+  const d = new Date(rec.scan.captured_at);
+  return d.toLocaleDateString("fr-FR") + " " + d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+}
+
+function uiText(text, x, y, size = 32, color = INK, weight = "") {
+  const c = ui.ctx;
+  c.fillStyle = color;
+  c.font = `${weight} ${size}px system-ui, sans-serif`;
+  c.textAlign = "left";
+  c.textBaseline = "middle";
+  c.fillText(text, x, y, PANEL.CW - x - 30);
+}
+
+function roundRect(c, x, y, w, h, r) {
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+
+function uiButton(label, x, y, w, h, action, opts = {}) {
+  const enabled = opts.enabled !== false;
+  const hover = enabled && ui.hover === ui.buttons.length;
+  ui.buttons.push({ x, y, w, h, action: enabled ? action : null });
+  const c = ui.ctx;
+  const filled = opts.primary || opts.danger;
+  c.fillStyle = !enabled ? "#dde1e7"
+    : opts.primary ? (hover ? "#1558c0" : "#1f6feb")
+    : opts.danger ? (hover ? "#9b1c13" : "#d92d20")
+    : hover ? "#c9dcff" : "#e8eefb";
+  roundRect(c, x, y, w, h, 14);
+  c.fill();
+  if (hover) {
+    c.lineWidth = 4;
+    c.strokeStyle = "#0b3d91";
+    c.stroke();
+  }
+  if (!label) return;
+  c.fillStyle = !enabled ? "#8a929c" : filled ? "#fff" : "#10233f";
+  c.font = `600 ${opts.size || 32}px system-ui, sans-serif`;
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  c.fillText(label, x + w / 2, y + h / 2, w - 24);
+}
+
+const SCREENS = {
+  home() {
+    const cur = xr.record && xr.record.scan.captured_at ? xr.record : null;
+    uiText(cur ? `Pièce en cours : ${cur.scan.name}` : "Aucune pièce en cours", 40, 135, 36, INK, "600");
+    uiText(cur ? countsText(cur.counts) + (cur.pc_id ? " · envoyée au PC" : "")
+      : "Commencez par « Nouvelle pièce ».", 40, 182, 28, MUTED);
+    const pending = records.filter((r) => !r.pc_id).length;
+    uiButton("Nouvelle pièce", 40, 225, 460, 100, () => go("name"), { primary: true, size: 36 });
+    uiButton(cur ? `Relire « ${cur.scan.name} »` : "Relire la pièce", 524, 225, 460, 100,
+      () => go("check"), { enabled: !!cur });
+    uiButton(`Mes relevés (${records.length})`, 40, 345, 460, 100, () => { ui.page = 0; go("list"); });
+    uiButton(pending ? `Envoyer au PC (${pending})` : "Envoyer au PC", 524, 345, 460, 100,
+      () => sendAll(), { enabled: pc.online && pending > 0 });
+    uiButton("Enregistrer les fichiers", 40, 465, 460, 100, () => saveAll(), { enabled: records.length > 0 });
+    uiButton("Quitter", 524, 465, 460, 100, () => xr.session.end(), { danger: true });
+    uiText("Viser + gâchette : choisir   ·   Grip : afficher / cacher ce menu", 40, 615, 26, MUTED);
+    uiText(pc.online ? "Câble branché et ArchiScan lancé sur le PC : l'envoi est possible."
+      : "Sans PC, les relevés restent dans le casque. Envoyez-les plus tard.", 40, 660, 26, MUTED);
+  },
+
+  name() {
+    uiText("Quelle pièce allez-vous relever ?", 40, 130, 36, INK, "600");
+    const names = [...ROOM_NAMES, `Pièce ${records.length + 1}`];
+    names.forEach((n, i) => {
+      const x = 40 + (i % 3) * 320, y = 165 + Math.floor(i / 3) * 90;
+      uiButton(n, x, y, 304, 80, () => {
+        xr.record = newRecord(uniqueName(n));
+        go("check");
+      }, { size: 30 });
+    });
+    uiButton("Retour", 40, 630, 944, 80, () => go("home"));
+  },
+
+  check() {
+    const rec = xr.record;
+    const L = ui.live;
+    uiText(`Relevé : ${rec.scan.name}`, 40, 130, 38, INK, "bold");
+    if (!L || !L.total) {
+      uiText("Aucun mur détecté ici.", 40, 190, 32, RED, "600");
+      uiText("Configurez l'espace de cette pièce avec le bouton ci-dessous.", 40, 235, 28, MUTED);
+    } else {
+      uiText(`Détecté : ${countsText(L)}`, 40, 190, 32, INK, "600");
+      if (L.inside === false) uiText("Vous êtes hors de l'espace configuré : configurez cette pièce.", 40, 235, 28, RED, "600");
+      else if (L.inside) uiText("Vous êtes dans l'espace configuré.", 40, 235, 28, GREEN, "600");
+      uiText("Vérifiez que les contours colorés suivent bien les murs.", 40, 280, 28, MUTED);
+    }
+    uiButton("Enregistrer cette pièce", 40, 325, 944, 110, () => { xr.pendingCapture = "menu"; },
+      { primary: true, enabled: !!(L && L.total), size: 38 });
+    uiButton("Configurer l'espace (scanner la pièce)", 40, 455, 944, 100, roomCapture);
+    uiButton("Retour", 40, 575, 944, 90, () => go("home"));
+  },
+
+  list() {
+    uiText("Mes relevés", 40, 130, 38, INK, "bold");
+    const per = 4;
+    const pages = Math.max(1, Math.ceil(records.length / per));
+    ui.page = Math.min(ui.page, pages - 1);
+    if (pages > 1) uiText(`page ${ui.page + 1} / ${pages}`, 800, 130, 26, MUTED);
+    const items = records.slice(ui.page * per, ui.page * per + per);
+    if (!items.length) uiText("Aucun relevé pour l'instant.", 40, 220, 30, MUTED);
+    items.forEach((r, i) => {
+      const y = 170 + i * 105;
+      uiButton("", 40, y, 944, 95, () => { ui.detail = r.client_id; go("detail"); });
+      uiText(r.scan.name, 70, y + 32, 32, INK, "600");
+      uiText(`${countsText(r.counts)} · ${whenOf(r)}${r.pc_id ? " · sur le PC" : ""}`, 70, y + 70, 24, MUTED);
+    });
+    uiButton("◀", 40, 600, 200, 90, () => { ui.page--; ui.dirty = true; }, { enabled: ui.page > 0 });
+    uiButton("Retour", 260, 600, 504, 90, () => go("home"));
+    uiButton("▶", 784, 600, 200, 90, () => { ui.page++; ui.dirty = true; }, { enabled: ui.page < pages - 1 });
+  },
+
+  detail() {
+    const r = records.find((x) => x.client_id === ui.detail);
+    if (!r) {
+      ui.screen = "list";
+      return SCREENS.list();
+    }
+    uiText(r.scan.name, 40, 130, 40, INK, "bold");
+    uiText(`Relevé le ${whenOf(r)}`, 40, 195, 30, MUTED);
+    uiText(countsText(r.counts), 40, 240, 30, INK);
+    uiText(r.pc_id ? "Envoyé au PC." : "Pas encore envoyé au PC.", 40, 285, 30, r.pc_id ? GREEN : MUTED);
+    uiButton("Relire cette pièce (remplace le relevé)", 40, 340, 944, 100, () => { xr.record = r; go("check"); });
+    uiButton(ui.confirm ? "Confirmer la suppression" : "Supprimer", 40, 460, 460, 100, async () => {
+      if (!ui.confirm) {
+        ui.confirm = true;
+        ui.dirty = true;
+        return;
+      }
+      await dbDelete(r.client_id);
+      if (xr.record && xr.record.client_id === r.client_id) xr.record = null;
+      await loadScans();
+      go("list");
+      setStatus($("status"), `« ${r.scan.name} » supprimé.`, "ok");
+    }, { danger: true });
+    uiButton("Retour", 524, 460, 460, 100, () => go("list"));
+  },
+};
+
+function renderPanel() {
+  const c = ui.ctx;
+  ui.buttons = [];
+  c.fillStyle = "#faf8f4";
+  c.fillRect(0, 0, PANEL.CW, PANEL.CH);
+  c.fillStyle = "#1f6feb";
+  c.fillRect(0, 0, PANEL.CW, 80);
+  uiText("ArchiScan", 36, 40, 42, "#fff", "bold");
+  c.fillStyle = "#fff";
+  c.font = "600 26px system-ui, sans-serif";
+  c.textAlign = "right";
+  c.fillText(pc.online ? "● PC connecté" : "○ PC non connecté", PANEL.CW - 36, 40);
+  SCREENS[ui.screen]();
+  if (ui.msg) {
+    c.fillStyle = ui.kind === "err" ? "#fdecea" : ui.kind === "ok" ? "#e3f4e8" : "#eef2f8";
+    c.fillRect(0, 720, PANEL.CW, 80);
+    uiText(ui.msg, 36, 760, 28, ui.kind === "err" ? RED : ui.kind === "ok" ? GREEN : INK, "600");
+  }
+  const gl = xr.gl;
+  gl.bindTexture(gl.TEXTURE_2D, ui.tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ui.canvas);
+  ui.dirty = false;
+}
+
+// le panneau se pose face a l'utilisateur, un peu sous les yeux
+function placePanel(frame) {
+  const pose = frame.getViewerPose(xr.refSpace);
+  if (!pose) return;
+  const m = pose.transform.matrix;
+  let fx = -m[8], fz = -m[10];
+  const len = Math.hypot(fx, fz) || 1;
+  fx /= len;
+  fz /= len;
+  const h = pose.transform.position;
+  ui.pos = [h.x + fx * 0.85, h.y - 0.12, h.z + fz * 0.85];
+  ui.right = [-fz, 0, fx];
+  ui.normal = [-fx, 0, -fz]; // vers l'utilisateur
+  const { W, H } = PANEL, p = ui.pos, r = ui.right;
+  const corner = (sx, sy) => [p[0] + (r[0] * sx * W) / 2, p[1] + (sy * H) / 2, p[2] + (r[2] * sx * W) / 2];
+  const tl = corner(-1, 1), tr = corner(1, 1), bl = corner(-1, -1), br = corner(1, -1);
+  const v = [...tl, 0, 0, ...bl, 0, 1, ...tr, 1, 0, ...tr, 1, 0, ...bl, 0, 1, ...br, 1, 1];
+  const gl = xr.gl;
+  gl.bindBuffer(gl.ARRAY_BUFFER, ui.quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+  ui.needPlace = false;
+}
+
+// rayon de la manette contre le panneau : point touche, en pixels du panneau
+function hitPanel(pose) {
+  if (!ui.visible || !ui.pos) return null;
+  const m = pose.transform.matrix;
+  const o = [m[12], m[13], m[14]], d = [-m[8], -m[9], -m[10]], n = ui.normal;
+  const den = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+  if (den > -1e-4) return null;
+  const t = ((ui.pos[0] - o[0]) * n[0] + (ui.pos[1] - o[1]) * n[1] + (ui.pos[2] - o[2]) * n[2]) / den;
+  if (t <= 0) return null;
+  const h = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+  const x = (h[0] - ui.pos[0]) * ui.right[0] + (h[2] - ui.pos[2]) * ui.right[2];
+  const y = h[1] - ui.pos[1];
+  if (Math.abs(x) > PANEL.W / 2 || Math.abs(y) > PANEL.H / 2) return null;
+  return { o, h, px: (x / PANEL.W + 0.5) * PANEL.CW, py: (0.5 - y / PANEL.H) * PANEL.CH };
+}
+
+function buttonAt(hit) {
+  if (!hit) return -1;
+  return ui.buttons.findIndex((b) => b.action && hit.px >= b.x && hit.px <= b.x + b.w && hit.py >= b.y && hit.py <= b.y + b.h);
+}
+
+function onSelect(e) {
+  const pose = e.frame.getPose(e.inputSource.targetRaySpace, xr.refSpace);
+  const b = buttonAt(pose && hitPanel(pose));
+  if (b < 0) return;
+  Promise.resolve()
+    .then(ui.buttons[b].action)
+    .catch((err) => setStatus($("status"), String((err && err.message) || err), "err"));
+}
+
+function roomCapture() {
+  if (!xr.session.initiateRoomCapture) {
+    setStatus($("status"), "Indisponible ici : faites la configuration de l'espace dans les paramètres du casque.", "err");
+    return;
+  }
+  setStatus($("status"), "Configuration de l'espace en cours…");
+  xr.session.initiateRoomCapture()
+    .then(() => setStatus($("status"), "Espace configuré : vérifiez les contours.", "ok"))
+    // le Quest ne l'autorise qu'une fois par session
+    .catch((err) => setStatus($("status"), "Configuration impossible (" + err.message + ") : quittez et relancez l'app.", "err"));
+}
+
+function insidePolygon(x, z, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, , zi] = pts[i], [xj, , zj] = pts[j];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+// ce que le casque voit maintenant (affiche sur l'ecran de verification)
+function updateLive(frame, planes) {
+  const live = { wall: 0, door: 0, window: 0, total: planes.length, inside: null };
+  for (const p of planes) {
+    const k = kindOf(p.label);
+    if (k in live) live[k]++;
+  }
+  const floor = planes.find((p) => kindOf(p.label) === "floor");
+  const pose = frame.getViewerPose(xr.refSpace);
+  if (floor && pose) live.inside = insidePolygon(pose.transform.position.x, pose.transform.position.z, floor.vertices);
+  const key = JSON.stringify(live);
+  if (key !== ui.liveKey) {
+    ui.liveKey = key;
+    ui.live = live;
+    if (ui.screen === "check") ui.dirty = true;
   }
 }
 
@@ -401,19 +753,31 @@ function onFrame(t, frame) {
     xr.firstPlanesAt = now;
     remoteLog(`${planes.length} plans detectes : ` + planes.map((p) => p.label || "?").join(", "));
   }
-  // pas de configuration de l'espace : on la propose une fois
-  if (!planes.length && !xr.roomCaptureAsked && now - xr.t0 > 3000) {
-    xr.roomCaptureAsked = true;
-    if (session.initiateRoomCapture) {
-      remoteLog("Aucun plan : lancement de la configuration de l'espace.");
-      session.initiateRoomCapture().catch((e) => remoteLog("initiateRoomCapture : " + e, "warn"));
-    } else {
-      remoteLog("Aucun plan et initiateRoomCapture indisponible.", "warn");
+  updateLive(frame, planes);
+  if (ui.needPlace) placePanel(frame);
+
+  xr.rays = [];
+  let hover = -1;
+  if (ui.visible) {
+    for (const src of session.inputSources) {
+      if (src.targetRayMode !== "tracked-pointer") continue;
+      const pose = frame.getPose(src.targetRaySpace, xr.refSpace);
+      if (!pose) continue;
+      const hit = hitPanel(pose);
+      if (hit) {
+        xr.rays.push([hit.o, hit.h, true]);
+        const b = buttonAt(hit);
+        if (b >= 0) hover = b;
+      } else {
+        const m = pose.transform.matrix;
+        const o = [m[12], m[13], m[14]];
+        xr.rays.push([o, [o[0] - m[8] * 1.5, o[1] - m[9] * 1.5, o[2] - m[10] * 1.5], false]);
+      }
     }
   }
-  if (!xr.autoSaved && xr.firstPlanesAt && now - xr.firstPlanesAt > 2000) {
-    xr.autoSaved = true;
-    xr.pendingCapture = "auto";
+  if (hover !== ui.hover) {
+    ui.hover = hover;
+    ui.dirty = true;
   }
   // le XRFrame n'est valide que pendant ce rappel : la capture se fait ici
   if (xr.pendingCapture && !xr.saving) {
@@ -421,11 +785,11 @@ function onFrame(t, frame) {
     xr.pendingCapture = null;
     saveScan(frame, reason);
   }
+  if (ui.dirty && ui.visible) renderPanel();
   draw(frame, planes, now);
 }
 
-function newRecord() {
-  const name = $("room-name").value.trim() || defaultName();
+function newRecord(name) {
   return {
     client_id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
     scan: { version: 1, name, source: "webxr", user_agent: navigator.userAgent, planes: [], meshes: [] },
@@ -459,21 +823,19 @@ async function startXR() {
       xr.refSpace = await session.requestReferenceSpace("local");
       xr.refName = "local";
     }
-    Object.assign(xr, {
-      t0: performance.now(), firstPlanesAt: 0, roomCaptureAsked: false, autoSaved: false,
-      pendingCapture: null, record: newRecord(),
+    Object.assign(xr, { t0: performance.now(), firstPlanesAt: 0, pendingCapture: null, record: null, rays: [] });
+    go("home");
+    Object.assign(ui, { visible: true, needPlace: true, hover: -1 });
+    session.addEventListener("select", onSelect);
+    session.addEventListener("squeeze", () => {
+      ui.visible = !ui.visible;
+      if (ui.visible) Object.assign(ui, { needPlace: true, dirty: true });
     });
-    session.addEventListener("select", () => { xr.pendingCapture = "gachette"; });
-    session.addEventListener("squeeze", () => session.end());
     session.addEventListener("end", async () => {
       xr.session = null;
       btn.disabled = false;
       await loadScans();
-      $("room-name").value = defaultName();
-      if (APP_MODE) {
-        await checkPC();
-        if (pc.online) await sendAll(); // cable branche et ArchiScan lance : envoi direct
-      }
+      if (APP_MODE) window.close(); // l'app installee n'a pas de page a montrer
     });
     remoteLog(`Session immersive-ar demarree (repere ${xr.refName}).`);
     session.requestAnimationFrame(onFrame);
@@ -535,9 +897,6 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch((err) => setStatus($("status"), "Mode hors ligne indisponible : " + err, "err"));
 }
 initStorage();
-loadScans().then(() => {
-  $("room-name").value = defaultName();
-  initXR(); // apres le chargement : le nom par defaut tient compte des releves deja faits
-});
+loadScans().then(initXR); // apres le chargement : le menu connait les releves deja faits
 checkPC();
-setInterval(() => { if (!xr.session) checkPC(); }, 5000);
+setInterval(checkPC, 5000);

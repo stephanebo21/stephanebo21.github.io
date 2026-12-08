@@ -4,7 +4,7 @@
 // cache sinon. Les appels /api/ ne sont jamais mis en cache.
 "use strict";
 
-const CACHE = "archiscan-casque-v3";
+const CACHE = "archiscan-casque-v4";
 const SHELL = ["./", "casque.js", "casque.css", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 const NETWORK_TIMEOUT_MS = 2500;
 
