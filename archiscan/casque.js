@@ -18,6 +18,9 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 // Servie par le PC (http://localhost:8000/casque/), l'application parle a son origine ;
 // installee depuis GitHub Pages (APK), elle joint le PC par le cable (adb reverse).
 const PC_URL = location.port === "8000" ? "" : "http://localhost:8000";
+// lancee par l'icone de l'app installee (mode immersif) : pas de page 2D, on entre tout de suite
+// en realite mixte (le clic sur l'icone vaut geste de l'utilisateur)
+const APP_MODE = new URLSearchParams(location.search).get("app") === "immersive";
 const pc = { online: false };
 
 async function checkPC() {
@@ -467,6 +470,10 @@ async function startXR() {
       btn.disabled = false;
       await loadScans();
       $("room-name").value = defaultName();
+      if (APP_MODE) {
+        await checkPC();
+        if (pc.online) await sendAll(); // cable branche et ArchiScan lance : envoi direct
+      }
     });
     remoteLog(`Session immersive-ar demarree (repere ${xr.refName}).`);
     session.requestAnimationFrame(onFrame);
@@ -490,6 +497,7 @@ async function initXR() {
   const ok = await navigator.xr.isSessionSupported("immersive-ar").catch(() => false);
   el.textContent = ok ? "Casque prêt pour le relevé." : "Ce navigateur ne gère pas la réalité mixte WebXR.";
   $("start").disabled = !ok;
+  if (ok && APP_MODE) startXR();
 }
 
 // ------------------------------------------------------------------ demarrage
@@ -526,8 +534,10 @@ $("save-all").addEventListener("click", saveAll);
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch((err) => setStatus($("status"), "Mode hors ligne indisponible : " + err, "err"));
 }
-initXR();
 initStorage();
-loadScans().then(() => { $("room-name").value = defaultName(); });
+loadScans().then(() => {
+  $("room-name").value = defaultName();
+  initXR(); // apres le chargement : le nom par defaut tient compte des releves deja faits
+});
 checkPC();
 setInterval(() => { if (!xr.session) checkPC(); }, 5000);
