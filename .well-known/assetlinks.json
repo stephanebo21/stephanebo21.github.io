@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "io.github.stephanebo21.archiscan",
+      "sha256_cert_fingerprints": [
+        "9D:15:7E:99:90:75:04:BF:AD:9E:92:E1:56:2C:D7:1C:8A:7C:7C:C8:82:E0:B9:87:E5:20:2E:88:68:C0:62:72"
+      ]
+    }
+  }
+]

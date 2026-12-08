@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1f6feb">
+  <title>ArchiScan - relevé</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <link rel="stylesheet" href="casque.css">
+</head>
+<body>
+  <header>
+    <h1>ArchiScan</h1>
+    <p id="pc" class="pill off">PC non connecté : les relevés restent dans le casque</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Nouveau relevé</h2>
+      <p id="xr-support" class="muted">Vérification de WebXR…</p>
+      <label class="name">Nom de la pièce <input id="room-name" type="text" maxlength="40" autocomplete="off"></label>
+      <button id="start" class="big" disabled>Démarrer le relevé</button>
+      <ul class="help">
+        <li>Le casque lit la <b>configuration de l'espace</b> (murs, portes, fenêtres). Si elle manque, il propose de la faire.</li>
+        <li>Le relevé est enregistré dans le casque dès que la pièce est lue. <b>Gâchette</b> : relire la pièce.</li>
+        <li><b>Grip</b> : terminer.</li>
+        <li>Contours : <span class="c-wall">murs</span>, <span class="c-door">portes</span>, <span class="c-window">fenêtres</span>, <span class="c-other">autres</span>.</li>
+      </ul>
+      <p id="status" class="status"></p>
+    </section>
+
+    <section class="card">
+      <h2>Relevés dans le casque</h2>
+      <div id="scans" class="muted">Chargement…</div>
+      <div class="row">
+        <button id="send-all" disabled>Envoyer au PC</button>
+        <button id="save-all" class="secondary">Enregistrer les fichiers</button>
+      </div>
+      <p id="export-status" class="status"></p>
+      <p class="muted small">
+        <b>Envoyer au PC</b> : câble branché et ArchiScan lancé sur le PC.<br>
+        <b>Enregistrer les fichiers</b> : marche sans PC. Les fichiers vont dans le dossier
+        Téléchargements du casque, et le PC les récupère par USB (« Importer depuis le casque »).
+      </p>
+      <p id="storage" class="muted small"></p>
+    </section>
+  </main>
+
+  <script src="casque.js"></script>
+</body>
+</html>
