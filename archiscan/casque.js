@@ -891,6 +891,11 @@ function newRecord(name) {
   };
 }
 
+// premier lancement de l'app installee : le navigateur refuse la session pendant que le casque
+// demande l'acces aux murs ; une fois l'autorisation donnee, on reessaie
+const XR_RETRIES = 20;
+let xrRetries = 0;
+
 async function startXR() {
   const btn = $("start");
   btn.disabled = true;
@@ -935,6 +940,7 @@ async function startXR() {
     btn.disabled = false;
     setStatus($("status"), "Impossible de démarrer : " + err.message, "err");
     remoteLog("requestSession : " + err, "error");
+    if (APP_MODE && err.name === "NotSupportedError" && xrRetries++ < XR_RETRIES) setTimeout(startXR, 1500);
   }
 }
 
