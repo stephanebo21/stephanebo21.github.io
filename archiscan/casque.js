@@ -373,8 +373,7 @@ function collectMeshes(frame) {
 
 // ------------------------------------------------------------------ pieces de l'etage
 // La configuration de l'espace du casque garde plusieurs pieces, toutes dans le repere de la
-// session : chaque sol est une piece ; murs, portes et fenetres vont a la piece vers laquelle
-// ils sont tournes, plafonds et meubles a celle qui les contient.
+// session.
 
 const OTHER_LEVEL = 1.0; // sol a plus de 1 m de celui de depart : un autre niveau, ignore
 const SAME_AREA = 0.04; // d'un lancement a l'autre, une piece se reconnait a sa surface (4 %)
@@ -410,35 +409,108 @@ function centerOf(plane) {
   return [0, 1, 2].map((k) => v.reduce((a, p) => a + p[k], 0) / v.length);
 }
 
+// Les murs d'une piece de la configuration de l'espace forment une boucle fermee dont les
+// coins se touchent exactement ; ceux de la piece voisine sont de l'autre cote de la cloison.
+// Chaque boucle est donc une piece. Son sol est celui dont le centre tombe dedans ; portes et
+// fenetres suivent le mur qui les porte, plafonds et meubles la boucle qui les contient.
+const CORNER = 0.03; // coins communs a moins de 3 cm
+
+function wallBase(p) {
+  const ymin = Math.min(...p.vertices.map((v) => v[1]));
+  const pts = p.vertices.filter((v) => v[1] - ymin < 0.05).map((v) => [v[0], v[2]]);
+  let best = [pts[0], pts[pts.length - 1]], d = -1;
+  for (const a of pts) for (const b of pts) {
+    const dd = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (dd > d) [best, d] = [[a, b], dd];
+  }
+  return best;
+}
+
+const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < CORNER;
+
+// coins dans l'ordre en suivant les murs de proche en proche
+function loopPolygon(segs) {
+  const left = segs.slice(1);
+  const poly = [segs[0][0]];
+  let end = segs[0][1];
+  while (left.length) {
+    const k = left.findIndex((s) => near(s[0], end) || near(s[1], end));
+    if (k < 0) return null; // boucle ouverte
+    const [s] = left.splice(k, 1);
+    poly.push(end);
+    end = near(s[0], end) ? s[1] : s[0];
+  }
+  return near(end, segs[0][0]) && poly.length >= 3 ? poly : null;
+}
+
 function segmentRooms(planes) {
-  const rooms = planes
-    .filter((p) => kindOf(p.label) === "floor" && Math.abs(centerOf(p)[1]) < OTHER_LEVEL)
-    .map((f) => {
-      const poly = f.vertices.map((v) => [v[0], v[2]]);
-      return { id: f.id, poly, area: polygonArea(poly), planes: [f] };
+  const walls = planes.filter((p) => kindOf(p.label) === "wall").map((p) => ({ p, seg: wallBase(p) }));
+  const parent = walls.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  walls.forEach((a, i) => walls.forEach((b, j) => {
+    if (i < j && a.seg.some((x) => b.seg.some((y) => near(x, y)))) parent[find(i)] = find(j);
+  }));
+  const groups = new Map();
+  walls.forEach((w, i) => {
+    const g = groups.get(find(i)) || [];
+    g.push(w);
+    groups.set(find(i), g);
+  });
+
+  const floors = planes.filter((p) => kindOf(p.label) === "floor" && Math.abs(centerOf(p)[1]) < OTHER_LEVEL)
+    .map((f) => ({ f, c: centerOf(f), area: polygonArea(f.vertices.map((v) => [v[0], v[2]])) }));
+  const taken = new Set();
+  const rooms = [];
+  // les plus grandes boucles d'abord : chacune prend le sol de surface la plus proche
+  const loops = [...groups.values()].map((g) => ({ g, loop: g.length >= 3 ? loopPolygon(g.map((w) => w.seg)) : null }))
+    .sort((a, b) => (b.loop ? polygonArea(b.loop) : 0) - (a.loop ? polygonArea(a.loop) : 0));
+  for (const { g, loop } of loops) {
+    const cx = g.reduce((a, w) => a + w.seg[0][0] + w.seg[1][0], 0) / (2 * g.length);
+    const cz = g.reduce((a, w) => a + w.seg[0][1] + w.seg[1][1], 0) / (2 * g.length);
+    const area = loop ? polygonArea(loop) : 0;
+    const match = floors
+      .filter((x) => !taken.has(x.f.id) && (loop ? insidePolygon(x.c[0], x.c[2], loop) : Math.hypot(x.c[0] - cx, x.c[2] - cz) < 1.5))
+      .sort((a, b) => Math.abs(a.area - area) - Math.abs(b.area - area))[0];
+    const floor = match ? match.f : null;
+    if (floor) taken.add(floor.id);
+    if (!loop && !floor) continue; // quelques murs isoles : pas une piece
+    const poly = loop || floor.vertices.map((v) => [v[0], v[2]]);
+    rooms.push({
+      id: floor ? floor.id : g[0].p.id, poly, area: polygonArea(poly),
+      planes: [...(floor ? [floor] : []), ...g.map((w) => w.p)], walls: g,
     });
+  }
+
   for (const p of planes) {
-    if (kindOf(p.label) === "floor") continue;
+    const kind = kindOf(p.label);
+    if (kind === "wall" || kind === "floor") continue;
     const c = centerOf(p);
     let room;
-    if (Math.abs(p.normal[1]) < 0.5) { // vertical : la piece devant sa face
-      const len = Math.hypot(p.normal[0], p.normal[2]) || 1;
-      const ahead = (s) => [c[0] + (s * 0.3 * p.normal[0]) / len, c[2] + (s * 0.3 * p.normal[2]) / len];
-      const near = rooms.filter((r) => distToPolygon(c[0], c[2], r.poly) < 0.5);
-      room = near.find((r) => insidePolygon(...ahead(1), r.poly)) || near.find((r) => insidePolygon(...ahead(-1), r.poly));
-    } else {
-      room = rooms.find((r) => insidePolygon(c[0], c[2], r.poly));
+    if (kind === "door" || kind === "window") { // sur le mur le plus proche
+      let best = 0.25;
+      for (const r of rooms) for (const w of r.walls) {
+        const [a, b] = w.seg;
+        const dx = b[0] - a[0], dz = b[1] - a[1], len = Math.hypot(dx, dz) || 1;
+        const t = ((c[0] - a[0]) * dx + (c[2] - a[1]) * dz) / (len * len);
+        if (t < -0.05 || t > 1.05) continue;
+        const d = Math.abs(((c[0] - a[0]) * dz - (c[2] - a[1]) * dx) / len);
+        if (d < best) [best, room] = [d, r];
+      }
+    } else { // plafond, meubles : la plus petite piece qui le contient
+      room = rooms.filter((r) => insidePolygon(c[0], c[2], r.poly)).sort((a, b) => a.area - b.area)[0]
+        || rooms.map((r) => [distToPolygon(c[0], c[2], r.poly), r]).filter(([d]) => d < 0.5).sort((a, b) => a[0] - b[0]).map(([, r]) => r)[0];
     }
     if (room) room.planes.push(p);
   }
   for (const r of rooms) {
+    delete r.walls;
     r.counts = { wall: 0, door: 0, window: 0 };
     for (const p of r.planes) {
       const k = kindOf(p.label);
       if (k in r.counts) r.counts[k]++;
     }
   }
-  return rooms.filter((r) => r.counts.wall > 0);
+  return rooms;
 }
 
 // au premier passage de la session : les pieces deja enregistrees de l'etage retrouvent leur nom
