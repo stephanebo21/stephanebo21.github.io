@@ -4,12 +4,13 @@
 // cache sinon. Les appels /api/ ne sont jamais mis en cache.
 "use strict";
 
-const CACHE = "archiscan-casque-v5";
+const CACHE = "archiscan-casque-v6";
 const SHELL = ["./", "casque.js", "casque.css", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 const NETWORK_TIMEOUT_MS = 2500;
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  const fresh = SHELL.map((u) => new Request(u, { cache: "no-cache" }));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(fresh)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (e) => {
@@ -30,7 +31,9 @@ self.addEventListener("fetch", (e) => {
   // toutes les navigations dans l'application ouvrent la meme page
   const key = req.mode === "navigate" ? new URL("./", location.href).href : req;
   e.respondWith(
-    withTimeout(fetch(req), NETWORK_TIMEOUT_MS)
+    // no-cache : GitHub Pages fait garder les fichiers 10 min par le navigateur ; on revalide
+    // a chaque fois pour recevoir tout de suite une mise a jour
+    withTimeout(fetch(req.url, { cache: "no-cache", credentials: "same-origin" }), NETWORK_TIMEOUT_MS)
       .then((resp) => {
         if (resp.ok) {
           const copy = resp.clone();
