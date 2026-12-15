@@ -31,8 +31,13 @@ function kindOf(label) {
 
 const xr = {
   session: null, gl: null, refSpace: null, flat: null, tex: null, buf: null,
-  labels: true, captureAsked: false, t0: 0, textures: new Map(),
+  labels: true, captureAsked: false, t0: 0, textures: new Map(), message: null, rescan: false,
 };
+
+// message flottant devant l'utilisateur pendant ms millisecondes
+function say(lines, ms) {
+  xr.message = { lines, until: performance.now() + ms };
+}
 
 // ------------------------------------------------------------------ surfaces detectees
 
@@ -189,17 +194,16 @@ function drawFlat(gl, pose, layer, data, mode) {
   gl.disableVertexAttribArray(P.aCol);
 }
 
-// cotes tournees vers l'utilisateur, a quelques centimetres devant leur surface
-function drawLabels(gl, pose, layer, surfaces) {
+// etiquettes ({lines, c} : texte et centre) tournees vers l'utilisateur
+function drawLabels(gl, pose, layer, items) {
   const head = pose.transform.position;
   const P = xr.tex;
   gl.useProgram(P.p);
   gl.bindBuffer(gl.ARRAY_BUFFER, xr.buf);
   gl.enableVertexAttribArray(P.aPos);
   gl.enableVertexAttribArray(P.aUV);
-  for (const s of surfaces) {
-    const t = labelTexture(labelOf(s));
-    const c = lifted(s.c, s.n, 0.05);
+  for (const { lines, c } of items) {
+    const t = labelTexture(lines);
     let vx = head.x - c[0], vz = head.z - c[2];
     const len = Math.hypot(vx, vz) || 1;
     vx /= len;
@@ -225,8 +229,7 @@ function onFrame(t, frame) {
   session.requestAnimationFrame(onFrame);
   const surfaces = collect(frame);
   if (!xr.captureAsked && performance.now() - xr.t0 > ROOM_CAPTURE_DELAY_MS && !(frame.detectedPlanes || new Set()).size) {
-    xr.captureAsked = true;
-    if (session.initiateRoomCapture) session.initiateRoomCapture().catch(() => {});
+    roomCapture(session);
   }
   const gl = xr.gl;
   const layer = session.renderState.baseLayer;
@@ -241,17 +244,50 @@ function onFrame(t, frame) {
   const g = geometry(surfaces);
   drawFlat(gl, pose, layer, g.tris, gl.TRIANGLES);
   drawFlat(gl, pose, layer, g.lines, gl.LINES);
-  if (xr.labels) drawLabels(gl, pose, layer, surfaces);
+  // cotes a quelques centimetres devant leur surface ; un mur les cache
+  if (xr.labels) drawLabels(gl, pose, layer, surfaces.map((s) => ({ lines: labelOf(s), c: lifted(s.c, s.n, 0.05) })));
+  // message : 1,1 m devant l'utilisateur, un peu sous les yeux, jamais cache
+  if (xr.message && performance.now() < xr.message.until) {
+    const m = pose.transform.matrix, h = pose.transform.position;
+    const len = Math.hypot(m[8], m[10]) || 1;
+    const c = [h.x - (m[8] / len) * 1.1, h.y - 0.25, h.z - (m[10] / len) * 1.1];
+    gl.disable(gl.DEPTH_TEST);
+    drawLabels(gl, pose, layer, [{ lines: xr.message.lines, c }]);
+  }
 }
 
 // ------------------------------------------------------------------ session
+
+// scan de l'espace par le casque (configuration de l'espace) : murs, portes, fenetres a jour
+function roomCapture(session) {
+  xr.captureAsked = true;
+  if (!session.initiateRoomCapture) {
+    say(["Scan indisponible ici :", "Paramètres > Espace physique"], 5000);
+    return;
+  }
+  say(["Scan de l'espace…"], 3000);
+  session.initiateRoomCapture()
+    .then(() => say(["Espace mis à jour"], 3000))
+    .catch((err) => say(["Scan impossible", err.message], 5000));
+}
+
+// gachette : nouveau scan. Le Quest n'en autorise qu'un par session : la fois suivante, on
+// ouvre une nouvelle session (le geste de la gachette l'autorise) qui scanne des son debut
+function onSelect() {
+  if (!xr.captureAsked) {
+    roomCapture(xr.session);
+    return;
+  }
+  xr.rescan = true;
+  xr.session.end();
+}
 
 // premier lancement de l'app installee : le navigateur refuse la session pendant que le casque
 // demande l'acces aux murs ; une fois l'autorisation donnee, on reessaie
 const XR_RETRIES = 20;
 let xrRetries = 0;
 
-async function startXR() {
+async function startXR(scan = false) {
   const btn = $("start");
   btn.disabled = true;
   try {
@@ -275,11 +311,18 @@ async function startXR() {
     }
     Object.assign(xr, { t0: performance.now(), captureAsked: false, labels: true });
     session.addEventListener("squeeze", () => { xr.labels = !xr.labels; }); // grip : cotes
+    session.addEventListener("select", onSelect);
     session.addEventListener("end", () => {
       xr.session = null;
       btn.disabled = false;
+      if (xr.rescan) {
+        xr.rescan = false;
+        startXR(true);
+      }
     });
     session.requestAnimationFrame(onFrame);
+    if (scan) setTimeout(() => roomCapture(session), 500);
+    else say(["Gâchette : scanner l'espace", "Grip : afficher / masquer les cotes"], 6000);
     $("status").textContent = "";
   } catch (err) {
     btn.disabled = false;
@@ -300,6 +343,6 @@ async function initXR() {
   if (ok && APP_MODE) startXR();
 }
 
-$("start").addEventListener("click", startXR);
+$("start").addEventListener("click", () => startXR());
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 initXR();
