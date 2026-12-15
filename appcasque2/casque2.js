@@ -15,6 +15,9 @@ const KINDS = {
   window: { fill: [0.25, 0.6, 1.0, 0.35], line: [0.25, 0.6, 1.0, 1], lift: 0.012 },
 };
 const LABEL_HEIGHT = 0.07; // hauteur d'une ligne de cote dans la piece (m)
+// sans aucune surface au bout de ce delai, le casque n'a pas de configuration de l'espace : on
+// la propose (une seule fois par session). Les surfaces peuvent mettre quelques secondes a venir.
+const ROOM_CAPTURE_DELAY_MS = 8000;
 
 // seuls les murs (pas la decoration murale, ni les murs invisibles des pieces ouvertes),
 // les portes et les fenetres
@@ -221,8 +224,7 @@ function onFrame(t, frame) {
   const session = frame.session;
   session.requestAnimationFrame(onFrame);
   const surfaces = collect(frame);
-  // pas de configuration de l'espace : on la propose une fois (une seule par session)
-  if (!surfaces.length && !xr.captureAsked && performance.now() - xr.t0 > 3000) {
+  if (!xr.captureAsked && performance.now() - xr.t0 > ROOM_CAPTURE_DELAY_MS && !(frame.detectedPlanes || new Set()).size) {
     xr.captureAsked = true;
     if (session.initiateRoomCapture) session.initiateRoomCapture().catch(() => {});
   }
