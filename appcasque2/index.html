@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1a7f37">
+  <title>AppCasque2 - murs, portes, fenêtres</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <style>
+    body { margin: 0; font: 20px/1.5 "Segoe UI", system-ui, sans-serif; color: #2b2b2b; background: #f6f8f4; }
+    main { max-width: 760px; margin: 0 auto; padding: 32px 24px; }
+    h1 { margin: 0 0 4px; font-size: 32px; }
+    .muted { color: #6b6b6b; }
+    button { font: inherit; width: 100%; padding: 18px; margin: 16px 0; border: 0; border-radius: 12px; background: #1a7f37; color: #fff; font-size: 22px; cursor: pointer; }
+    button:disabled { background: #b9c7bd; cursor: default; }
+    .c-wall { color: #6b6b6b; } .c-door { color: #1f8a4c; } .c-window { color: #2470c2; }
+    #status { color: #b42318; font-weight: 600; min-height: 1.5em; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>AppCasque2</h1>
+    <p class="muted">Détection en direct des murs, portes et fenêtres. Rien n'est enregistré.</p>
+    <p id="support" class="muted">Vérification de WebXR…</p>
+    <button id="start" disabled>Voir murs, portes et fenêtres</button>
+    <ul>
+      <li>Le casque lit sa <b>configuration de l'espace</b> ; si elle manque, il propose de la faire.</li>
+      <li>Sur les vraies surfaces : <span class="c-wall">murs</span> avec leur longueur,
+        <span class="c-door">portes</span> et <span class="c-window">fenêtres</span> avec largeur × hauteur (et allège).</li>
+      <li><b>Grip</b> : masquer / afficher les cotes. Quitter : bouton Meta, puis « Quitter ».</li>
+    </ul>
+    <p id="status"></p>
+  </main>
+  <script src="casque2.js"></script>
+</body>
+</html>
