@@ -293,7 +293,7 @@ async function sendMesh(mesh) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       project_id: mesh.project_id, project: mesh.project, etage: mesh.etage, captured_at: mesh.captured_at,
-      vertices: base64(mesh.vertices), indices: base64(mesh.indices),
+      vertices: base64(mesh.vertices), indices: base64(mesh.indices), parts: mesh.parts || null,
     }),
   });
   if (!r.ok) throw new Error(`HTTP ${r.status} ${await r.text()}`);
@@ -577,16 +577,32 @@ function roomName(room) {
   return xr.roomNames.get(room.id) || null;
 }
 
-// maillage 3D de la configuration de l'espace ("global mesh") : l'apercu 3D du casque, tel
-// quel, dans le repere des plans. A lire pendant le rappel de l'image (XRFrame valide).
+// maillage 3D de la configuration de l'espace : l'apercu 3D du casque, tel quel, dans le
+// repere des plans. Le casque en donne un par piece ; les boites a 8 sommets sont les volumes
+// des meubles, laisses de cote. A lire pendant le rappel de l'image (XRFrame valide).
+const MESH_MIN_VERTICES = 64;
+
 function captureMesh(frame) {
-  const mesh = frame.detectedMeshes && [...frame.detectedMeshes].find((m) => m.semanticLabel === "global mesh");
-  const pose = mesh && frame.getPose(mesh.meshSpace, xr.refSpace);
-  if (!pose) return null;
-  const m = pose.transform.matrix, src = mesh.vertices;
-  const vertices = new Float32Array(src.length);
-  for (let i = 0; i + 2 < src.length; i += 3) vertices.set(applyMatrix(m, src[i], src[i + 1], src[i + 2]), i);
-  return { vertices, indices: Uint32Array.from(mesh.indices) };
+  const found = [];
+  for (const mesh of frame.detectedMeshes || []) {
+    if (mesh.vertices.length / 3 < MESH_MIN_VERTICES) continue;
+    const pose = frame.getPose(mesh.meshSpace, xr.refSpace);
+    if (pose) found.push({ mesh, m: pose.transform.matrix });
+  }
+  if (!found.length) return null;
+  const nv = found.reduce((a, f) => a + f.mesh.vertices.length, 0);
+  const ni = found.reduce((a, f) => a + f.mesh.indices.length, 0);
+  const vertices = new Float32Array(nv), indices = new Uint32Array(ni), parts = [];
+  let vo = 0, io = 0;
+  for (const { mesh, m } of found) {
+    const src = mesh.vertices;
+    for (let i = 0; i + 2 < src.length; i += 3) vertices.set(applyMatrix(m, src[i], src[i + 1], src[i + 2]), vo + i);
+    for (let i = 0; i < mesh.indices.length; i++) indices[io + i] = mesh.indices[i] + vo / 3;
+    parts.push(mesh.indices.length / 3); // triangles de chaque piece, dans l'ordre
+    vo += src.length;
+    io += mesh.indices.length;
+  }
+  return { vertices, indices, parts };
 }
 
 async function saveEtage(planes, frame) {
