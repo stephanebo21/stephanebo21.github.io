@@ -112,6 +112,7 @@ function loadProject() {
 
 function setProject(p) {
   project = p;
+  etage = null; // l'etage en cours appartient a l'ancien projet : ne pas le reprendre
   try {
     localStorage.setItem(PROJECT_KEY, JSON.stringify(p));
   } catch {
@@ -326,13 +327,20 @@ async function saveFile(rec) {
 }
 
 async function saveAll() {
-  // un seul fichier pour tous les releves : le navigateur bloque les telechargements en rafale
-  download(`archiscan-lot-${stampOf(new Date().toISOString())}.json`, records.map((r) => r.scan));
+  // un seul fichier pour tous les releves et maillages 3D : le navigateur bloque les
+  // telechargements en rafale
+  download(`archiscan-lot-${stampOf(new Date().toISOString())}.json`, {
+    scans: records.map((r) => r.scan),
+    maillages: meshes.map((m) => ({
+      etage_id: m.etage_id, project_id: m.project_id, project: m.project, etage: m.etage, captured_at: m.captured_at,
+      vertices: base64(m.vertices), indices: base64(m.indices), parts: m.parts || null,
+    })),
+  });
   for (const rec of records) {
     rec.file_saved = true;
     await dbPut(rec);
   }
-  setStatus($("export-status"), `${records.length} relevé(s) enregistré(s) dans Téléchargements.`, "ok");
+  setStatus($("export-status"), `${records.length} relevé(s)${meshes.length ? ` et ${meshes.length} maillage(s) 3D` : ""} enregistré(s) dans Téléchargements.`, "ok");
   await loadScans();
 }
 
