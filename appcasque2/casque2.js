@@ -31,7 +31,7 @@ function kindOf(label) {
 
 const xr = {
   session: null, gl: null, refSpace: null, flat: null, tex: null, buf: null,
-  labels: true, captureAsked: false, t0: 0, textures: new Map(), message: null, rescan: false,
+  labels: true, captureAsked: false, scans: 0, t0: 0, textures: new Map(), message: null,
 };
 
 // message flottant devant l'utilisateur pendant ms millisecondes
@@ -258,28 +258,27 @@ function onFrame(t, frame) {
 
 // ------------------------------------------------------------------ session
 
-// scan de l'espace par le casque (configuration de l'espace) : murs, portes, fenetres a jour
+// scan de l'espace par le casque (configuration de l'espace) : murs, portes, fenetres a jour.
+// Le Quest n'en autorise qu'un par session, et terminer la session ferme l'app installee :
+// pour un nouveau scan, on quitte et on relance l'app.
 function roomCapture(session) {
   xr.captureAsked = true;
   if (!session.initiateRoomCapture) {
     say(["Scan indisponible ici :", "Paramètres > Espace physique"], 5000);
     return;
   }
+  const again = xr.scans++ > 0;
   say(["Scan de l'espace…"], 3000);
   session.initiateRoomCapture()
     .then(() => say(["Espace mis à jour"], 3000))
-    .catch((err) => say(["Scan impossible", err.message], 5000));
+    .catch((err) => say(again
+      ? ["Un scan par lancement :", "bouton Meta > Quitter, puis relancez"]
+      : ["Scan impossible", err.message], 6000));
 }
 
-// gachette : nouveau scan. Le Quest n'en autorise qu'un par session : la fois suivante, on
-// ouvre une nouvelle session (le geste de la gachette l'autorise) qui scanne des son debut
+// gachette : scanner l'espace (une piece de plus, ou refaire celle-ci)
 function onSelect() {
-  if (!xr.captureAsked) {
-    roomCapture(xr.session);
-    return;
-  }
-  xr.rescan = true;
-  xr.session.end();
+  roomCapture(xr.session);
 }
 
 // premier lancement de l'app installee : le navigateur refuse la session pendant que le casque
@@ -287,7 +286,7 @@ function onSelect() {
 const XR_RETRIES = 20;
 let xrRetries = 0;
 
-async function startXR(scan = false) {
+async function startXR() {
   const btn = $("start");
   btn.disabled = true;
   try {
@@ -309,20 +308,15 @@ async function startXR(scan = false) {
     } catch {
       xr.refSpace = await session.requestReferenceSpace("local");
     }
-    Object.assign(xr, { t0: performance.now(), captureAsked: false, labels: true });
+    Object.assign(xr, { t0: performance.now(), captureAsked: false, scans: 0, labels: true });
     session.addEventListener("squeeze", () => { xr.labels = !xr.labels; }); // grip : cotes
     session.addEventListener("select", onSelect);
     session.addEventListener("end", () => {
       xr.session = null;
       btn.disabled = false;
-      if (xr.rescan) {
-        xr.rescan = false;
-        startXR(true);
-      }
     });
     session.requestAnimationFrame(onFrame);
-    if (scan) setTimeout(() => roomCapture(session), 500);
-    else say(["Gâchette : scanner l'espace", "Grip : afficher / masquer les cotes"], 6000);
+    say(["Gâchette : scanner l'espace", "Grip : afficher / masquer les cotes"], 6000);
     $("status").textContent = "";
   } catch (err) {
     btn.disabled = false;
@@ -343,6 +337,6 @@ async function initXR() {
   if (ok && APP_MODE) startXR();
 }
 
-$("start").addEventListener("click", () => startXR());
+$("start").addEventListener("click", startXR);
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 initXR();

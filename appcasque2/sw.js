@@ -2,7 +2,7 @@
 // Reseau d'abord (mises a jour immediates), cache sinon.
 "use strict";
 
-const CACHE = "appcasque2-v3";
+const CACHE = "appcasque2-v4";
 const SHELL = ["./", "casque2.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 const NETWORK_TIMEOUT_MS = 2500;
 
