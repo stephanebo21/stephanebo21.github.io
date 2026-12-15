@@ -58,21 +58,26 @@ window.addEventListener("error", (e) => remoteLog(`Erreur JS : ${e.message} (${e
 
 const DB_NAME = "archiscan";
 const STORE = "scans";
+const MESHES = "maillages"; // maillage 3D de la configuration de l'espace, un par etage
 
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: "client_id" });
+    const req = indexedDB.open(DB_NAME, 2);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: "client_id" });
+      if (!db.objectStoreNames.contains(MESHES)) db.createObjectStore(MESHES, { keyPath: "etage_id" });
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-async function dbRun(mode, fn) {
+async function dbRun(mode, fn, store = STORE) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, mode);
-    const req = fn(tx.objectStore(STORE));
+    const tx = db.transaction(store, mode);
+    const req = fn(tx.objectStore(store));
     tx.oncomplete = () => resolve(req && req.result);
     tx.onerror = () => reject(tx.error);
   });
@@ -82,8 +87,13 @@ const dbAll = () => dbRun("readonly", (s) => s.getAll());
 const dbGet = (id) => dbRun("readonly", (s) => s.get(id));
 const dbPut = (rec) => dbRun("readwrite", (s) => s.put(rec));
 const dbDelete = (id) => dbRun("readwrite", (s) => s.delete(id));
+const meshAll = () => dbRun("readonly", (s) => s.getAll(), MESHES);
+const meshPut = (m) => dbRun("readwrite", (s) => s.put(m), MESHES);
+const meshDelete = (id) => dbRun("readwrite", (s) => s.delete(id), MESHES);
 
 let records = [];
+let meshes = [];
+const pendingCount = () => records.filter((r) => !r.pc_id).length + meshes.filter((m) => !m.pc_sent).length;
 
 // ------------------------------------------------------------------ projets (un par client)
 // Le casque ne permet pas de taper un nom : les projets s'appellent "Client 1", "Client 2"...
@@ -188,6 +198,7 @@ const inEtage = (r) => inProject(r) && !!etage && r.scan.etage_id === etage.id;
 
 async function loadScans() {
   records = (await dbAll()).sort((a, b) => b.scan.captured_at.localeCompare(a.scan.captured_at));
+  meshes = await meshAll();
   renderScans();
 }
 
@@ -198,7 +209,7 @@ function countsText(c) {
 function renderScans() {
   const box = $("scans");
   if (!box) return;
-  const pending = records.filter((r) => !r.pc_id).length;
+  const pending = pendingCount();
   $("send-all").disabled = !pc.online || !pending;
   $("send-all").textContent = pending ? `Envoyer au PC (${pending})` : "Envoyer au PC";
   $("save-all").disabled = !records.length;
@@ -253,8 +264,41 @@ async function sendAll() {
       return;
     }
   }
-  setStatus(out, `${ok} relevé(s) envoyé(s) au PC.`, "ok");
+  let sent3d = 0;
+  for (const mesh of meshes.filter((m) => !m.pc_sent)) {
+    setStatus(out, `Envoi du maillage 3D de « ${mesh.etage} »…`);
+    try {
+      await sendMesh(mesh);
+      sent3d++;
+    } catch (err) {
+      setStatus(out, `Échec pour le maillage 3D : ${err.message}`, "err");
+      await loadScans();
+      return;
+    }
+  }
+  setStatus(out, `${ok} relevé(s)${sent3d ? ` et ${sent3d} maillage(s) 3D` : ""} envoyé(s) au PC.`, "ok");
   await loadScans();
+}
+
+function base64(typed) {
+  const bytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+async function sendMesh(mesh) {
+  const r = await fetch(`${PC_URL}/api/etages/${encodeURIComponent(mesh.etage_id)}/maillage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      project_id: mesh.project_id, project: mesh.project, etage: mesh.etage, captured_at: mesh.captured_at,
+      vertices: base64(mesh.vertices), indices: base64(mesh.indices),
+    }),
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status} ${await r.text()}`);
+  mesh.pc_sent = true;
+  await meshPut(mesh);
 }
 
 function slug(text) {
@@ -533,7 +577,20 @@ function roomName(room) {
   return xr.roomNames.get(room.id) || null;
 }
 
-async function saveEtage(planes) {
+// maillage 3D de la configuration de l'espace ("global mesh") : l'apercu 3D du casque, tel
+// quel, dans le repere des plans. A lire pendant le rappel de l'image (XRFrame valide).
+function captureMesh(frame) {
+  const mesh = frame.detectedMeshes && [...frame.detectedMeshes].find((m) => m.semanticLabel === "global mesh");
+  const pose = mesh && frame.getPose(mesh.meshSpace, xr.refSpace);
+  if (!pose) return null;
+  const m = pose.transform.matrix, src = mesh.vertices;
+  const vertices = new Float32Array(src.length);
+  for (let i = 0; i + 2 < src.length; i += 3) vertices.set(applyMatrix(m, src[i], src[i + 1], src[i + 2]), i);
+  return { vertices, indices: Uint32Array.from(mesh.indices) };
+}
+
+async function saveEtage(planes, frame) {
+  const mesh = captureMesh(frame);
   const rooms = segmentRooms(planes);
   if (!rooms.length || !etage) {
     setStatus($("status"), "Aucune pièce détectée : configurez l'espace.", "err");
@@ -564,9 +621,16 @@ async function saveEtage(planes) {
     }
     // les pieces d'un enregistrement precedent de cet etage sont dans un autre repere : remplacees
     for (const old of records.filter(inEtage)) if (!kept.has(old.client_id)) await dbDelete(old.client_id);
+    if (mesh) {
+      await meshPut({
+        etage_id: etage.id, etage: etage.name, project_id: project ? project.id : null, project: project ? project.name : null,
+        captured_at: at, ...mesh, pc_sent: false,
+      });
+    }
     await loadScans();
     go("home");
-    const msg = `${etage.name} enregistré : ${rooms.length} pièce(s)`;
+    const msg = `${etage.name} enregistré : ${rooms.length} pièce(s)`
+      + (mesh ? ` + maillage 3D (${Math.round(mesh.indices.length / 3)} triangles)` : " (pas de maillage 3D)");
     setStatus($("status"), msg, "ok");
     remoteLog(msg);
     flash(FLASH_OK);
@@ -807,8 +871,10 @@ const SCREENS = {
     uiText(cur ? `Vous êtes dans : ${roomName(cur) || "pièce non nommée"} (${countsText(cur.counts)})`
       : xr.rooms.length ? "Vous êtes hors des pièces connues." : "Aucune pièce détectée : configurez l'espace.",
     40, 255, 28, cur && !roomName(cur) ? RED : INK, "600");
-    uiText(`${xr.rooms.length} pièce(s) détectée(s), ${named} nommée(s)`, 40, 292, 26, MUTED);
-    const pending = records.filter((r) => !r.pc_id).length;
+    const saved3d = etage && meshes.find((m) => m.etage_id === etage.id);
+    uiText(`${xr.rooms.length} pièce(s) détectée(s), ${named} nommée(s)`
+      + (saved3d ? ` · maillage 3D enregistré${saved3d.pc_sent ? " (sur le PC)" : ""}` : ""), 40, 292, 26, MUTED);
+    const pending = pendingCount();
     uiButton("Nommer cette pièce", 40, 325, 460, 90, () => askName(cur.id), { enabled: !!cur });
     uiButton(`Enregistrer l'étage (${xr.rooms.length})`, 524, 325, 460, 90, () => { xr.pendingCapture = "menu"; },
       { primary: true, enabled: !!etage && xr.rooms.length > 0 });
@@ -953,6 +1019,7 @@ async function deleteRecords(keep) {
 
 async function deleteEtage() {
   const name = etage.name;
+  await meshDelete(etage.id);
   const n = await deleteRecords((r) => !inEtage(r));
   go("home");
   setStatus($("status"), `${name} supprimé du casque (${n} pièce(s)).`, "ok");
@@ -960,6 +1027,7 @@ async function deleteEtage() {
 
 async function deleteProject() {
   const name = project.name;
+  for (const m of meshes) if ((m.project_id || "") === project.id) await meshDelete(m.etage_id);
   const n = await deleteRecords((r) => !inProject(r));
   const next = projects()[0];
   if (next && next.id) setProject({ id: next.id, name: next.name });
@@ -1121,7 +1189,7 @@ function onFrame(t, frame) {
   // le XRFrame n'est valide que pendant ce rappel : la capture se fait ici
   if (xr.pendingCapture && !xr.saving) {
     xr.pendingCapture = null;
-    saveEtage(planes);
+    saveEtage(planes, frame);
   }
   if (ui.dirty && ui.visible) renderPanel();
   draw(frame, planes, now);
